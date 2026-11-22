@@ -72,9 +72,13 @@ async function openaiCompat(url, key, model, system, msgs) {
     method: "POST",
     headers: { Authorization: "Bearer " + key, "content-type": "application/json" },
     body: JSON.stringify({ model, max_tokens: 400, messages: [{ role: "system", content: system }, ...msgs] }),
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(9000),
   });
-  if (!res.ok) throw new Error("http " + res.status);
+  if (!res.ok) {
+    let body = "";
+    try { body = (await res.text()).slice(0, 160); } catch (e) { /* ignore */ }
+    throw new Error("http " + res.status + " " + body);
+  }
   const d = await res.json();
   return stripThink(d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content);
 }
@@ -154,9 +158,24 @@ async function generate(env, tier, system, msgs, search) {
     try {
       const t = await PROVIDERS[name](env, system, msgs, search);
       if (t) return t;
-    } catch (e) { /* limit reached or provider down: try the next one */ }
+    } catch (e) { console.log("provider fail", name, String((e && e.message) || e).slice(0, 200)); }
   }
   return null;
+}
+
+
+// Admin only: tries every AI provider with a tiny prompt and shows which ones work (no keys are shown).
+async function diag(req, env) {
+  if (!isAdmin(req, env)) return json({ error: "forbidden" }, 403);
+  const out = {};
+  for (const name of [...FREE_ORDER, "claude"]) {
+    const t0 = Date.now();
+    try {
+      const r = await PROVIDERS[name](env, "Reply with exactly: OK", [{ role: "user", content: "hi" }], false);
+      out[name] = r ? "ok (" + (Date.now() - t0) + " ms): " + String(r).slice(0, 40) : "not configured (no key) or empty reply";
+    } catch (e) { out[name] = "FAIL: " + String((e && e.message) || e).slice(0, 220); }
+  }
+  return json(out);
 }
 
 async function chat(req, env) {
@@ -349,9 +368,10 @@ const ADMIN_PAGE = `<!doctype html><meta name=viewport content="width=device-wid
 <input id=d type=number value=30 style="width:100%;padding:10px;margin:6px 0">
 <input id=n placeholder="Customer name" style="width:100%;padding:10px;margin:6px 0">
 <select id=t style="width:100%;padding:10px;margin:6px 0"><option value=paid>paid (Claude Haiku)</option><option value=free>free (free models only)</option></select>
-<button onclick=mk() style="padding:10px 16px">Create key</button>
+<button onclick=mk() style="padding:10px 16px">Create key</button> <button onclick=dg() style="padding:10px 16px">Test AI providers</button>
 <pre id=o style="font-size:18px;white-space:pre-wrap"></pre>
 <script>
+async function dg(){o.textContent='Testing... (up to 1 minute)';const r=await fetch('/admin/diag',{headers:{Authorization:'Bearer '+s.value}});o.textContent=r.ok?JSON.stringify(await r.json(),null,1):'Error '+r.status}
 async function mk(){const r=await fetch('/admin/create-key',{method:'POST',headers:{Authorization:'Bearer '+s.value,'content-type':'application/json'},body:JSON.stringify({days:+d.value,note:n.value,tier:t.value})});o.textContent=r.ok?JSON.stringify(await r.json(),null,1):'Error '+r.status}
 </script>`;
 
@@ -366,6 +386,7 @@ export default {
         return await adminAction(req, env, "UPDATE licenses SET device_id=NULL WHERE key=?");
       if (req.method === "POST" && p === "/admin/revoke")
         return await adminAction(req, env, "UPDATE licenses SET revoked=1 WHERE key=?");
+      if (req.method === "GET" && p === "/admin/diag") return await diag(req, env);
       if (req.method === "GET" && p === "/admin")
         return new Response(ADMIN_PAGE, { headers: { "content-type": "text/html;charset=utf-8" } });
       if (req.method === "GET" && p === "/buy")
