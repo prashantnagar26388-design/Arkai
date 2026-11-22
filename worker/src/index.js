@@ -71,7 +71,10 @@ async function openaiCompat(url, key, model, system, msgs) {
   const res = await fetch(url, {
     method: "POST",
     headers: { Authorization: "Bearer " + key, "content-type": "application/json" },
-    body: JSON.stringify({ model, max_tokens: 400, messages: [{ role: "system", content: system }, ...msgs] }),
+    body: JSON.stringify(Object.assign(
+      { model, max_tokens: 700, messages: [{ role: "system", content: system }, ...msgs] },
+      /gpt-oss/i.test(model) ? { reasoning_effort: "low" } : {}   // keep "thinking" short so the reply is not cut off
+    )),
     signal: AbortSignal.timeout(9000),
   });
   if (!res.ok) {
@@ -105,6 +108,47 @@ async function openrouterModels(env) {
   return orCache.ids;
 }
 
+// ---- Model names change often, so we ask each provider which models exist and try the best ones.
+const modelCache = {};
+const lastModel = {};
+async function listModels(name, url, key) {
+  const c = modelCache[name];
+  if (c && Date.now() - c.at < 6 * 3600 * 1000) return c.ids;
+  try {
+    const r = await fetch(url, { headers: { Authorization: "Bearer " + key }, signal: AbortSignal.timeout(6000) });
+    if (!r.ok) throw new Error("list " + r.status);
+    const d = await r.json();
+    const ids = (d.data || []).map(x => String(x.id || "").replace(/^models\//, "")).filter(Boolean);
+    modelCache[name] = { at: Date.now(), ids };
+    return ids;
+  } catch (e) { return (c && c.ids) || []; }
+}
+function pickByPreference(ids, prefer, avoid, max) {
+  const bad = new RegExp(avoid, "i");
+  const ok = ids.filter(id => !bad.test(id));
+  const out = [];
+  for (const p of prefer) for (const id of ok) if (id.toLowerCase().includes(p) && !out.includes(id)) out.push(id);
+  return out.slice(0, max);
+}
+const versionOf = id => { const m = id.match(/(\d+(?:\.\d+)?)/); return m ? parseFloat(m[1]) : 0; };
+
+// Tries the candidate models in order. A "model not found / not allowed" error moves on to the next model;
+// a rate-limit or server error stops (the next provider is better placed to answer).
+async function tryModels(name, candidates, run) {
+  let lastErr = null;
+  for (const model of [...new Set(candidates.filter(Boolean))].slice(0, 4)) {
+    try {
+      const t = await run(model);
+      if (t) { lastModel[name] = model; return t; }
+    } catch (e) {
+      lastErr = e;
+      if (!/^http (400|403|404|410)\b/.test(String((e && e.message) || e)) && !/deprecated|not found|no longer/i.test(String((e && e.message) || e))) throw e;
+    }
+  }
+  if (lastErr) throw lastErr;
+  return null;
+}
+
 const PROVIDERS = {
   claude: async (env, system, msgs, search) => {
     if (!env.ANTHROPIC_API_KEY) return null;
@@ -120,9 +164,28 @@ const PROVIDERS = {
     const d = await res.json();
     return (d.content || []).filter(x => x.type === "text").map(x => x.text).join("").trim();
   },
-  groq: (env, s, m) => env.GROQ_API_KEY && openaiCompat("https://api.groq.com/openai/v1/chat/completions", env.GROQ_API_KEY, env.GROQ_MODEL || "llama-3.3-70b-versatile", s, m),
-  cerebras: (env, s, m) => env.CEREBRAS_API_KEY && openaiCompat("https://api.cerebras.ai/v1/chat/completions", env.CEREBRAS_API_KEY, env.CEREBRAS_MODEL || "gpt-oss-120b", s, m),
-  gemini: (env, s, m) => env.GEMINI_API_KEY && openaiCompat("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", env.GEMINI_API_KEY, env.GEMINI_MODEL || "gemini-2.5-flash", s, m),
+  groq: async (env, s, m) => {
+    if (!env.GROQ_API_KEY) return null;
+    const ids = await listModels("groq", "https://api.groq.com/openai/v1/models", env.GROQ_API_KEY);
+    const found = pickByPreference(ids, ["gpt-oss-120b", "llama-3.3-70b", "qwen3", "llama-4", "gpt-oss-20b", "llama-3.1-8b"], "whisper|tts|orpheus|guard|safeguard|compound|embed|prompt|distil", 3);
+    return tryModels("groq", [env.GROQ_MODEL, ...found, "openai/gpt-oss-120b", "llama-3.1-8b-instant"],
+      model => openaiCompat("https://api.groq.com/openai/v1/chat/completions", env.GROQ_API_KEY, model, s, m));
+  },
+  cerebras: async (env, s, m) => {
+    if (!env.CEREBRAS_API_KEY) return null;
+    const ids = await listModels("cerebras", "https://api.cerebras.ai/v1/models", env.CEREBRAS_API_KEY);
+    const found = pickByPreference(ids, ["gpt-oss-120b", "llama-3.3-70b", "qwen-3", "llama3.1-8b"], "embed|guard", 3);
+    return tryModels("cerebras", [env.CEREBRAS_MODEL, ...found, "gpt-oss-120b", "llama3.1-8b"],
+      model => openaiCompat("https://api.cerebras.ai/v1/chat/completions", env.CEREBRAS_API_KEY, model, s, m));
+  },
+  gemini: async (env, s, m) => {
+    if (!env.GEMINI_API_KEY) return null;
+    const ids = await listModels("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/models", env.GEMINI_API_KEY);
+    const flash = ids.filter(id => /^gemini-[\d.]+-flash/.test(id) && !/lite|image|tts|live|audio|embed|robot|computer|native|exp|thinking|8b|vision|preview/i.test(id))
+      .sort((a, b) => versionOf(b) - versionOf(a));
+    return tryModels("gemini", [env.GEMINI_MODEL, "gemini-flash-latest", ...flash, "gemini-flash-lite-latest"],
+      model => openaiCompat("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", env.GEMINI_API_KEY, model, s, m));
+  },
   // OpenRouter: ONE key, up to 20 ":free" models tried one after another.
   // Note: OpenRouter's daily limit (50, or 1000 after $10 lifetime top-up) is for the whole account across ALL
   // free models, and failed tries count too. So we keep tries per message small and stop when our own counter hits the cap.
@@ -134,25 +197,32 @@ const PROVIDERS = {
     const cap = Number(env.OPENROUTER_DAILY_CAP || 45);
     const day = new Date().toISOString().slice(0, 10);
     const start = Math.floor(Math.random() * models.length);
+    let lastErr = null;
     for (let i = 0, tries = 0; i < models.length && tries < maxTries; i++) {
       if ((await bump(env, "sys:openrouter", "d:" + day)) > cap) return null;
       tries++;
       try {
         const t = await openaiCompat("https://openrouter.ai/api/v1/chat/completions", env.OPENROUTER_API_KEY, models[(start + i) % models.length], s, m);
         if (t) return t;
-      } catch (e) { /* this model is busy or limited: try the next one */ }
+      } catch (e) { lastErr = e; /* this model is busy or limited: try the next one */ }
     }
+    if (lastErr) throw lastErr;
     return null;
   },
   cloudflare: async (env, s, m) => {
     if (!env.AI) return null;
-    const r = await env.AI.run(env.CF_MODEL || "@cf/meta/llama-3.1-8b-instruct", { messages: [{ role: "system", content: s }, ...m], max_tokens: 400 });
-    return stripThink(r && r.response);
+    return tryModels("cloudflare", [env.CF_MODEL, "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast"], async model => {
+      try {
+        const r = await env.AI.run(model, { messages: [{ role: "system", content: s }, ...m], max_tokens: 500 });
+        return stripThink(r && (typeof r.response === "string" ? r.response : ""));
+      } catch (e) { throw new Error("http 404 " + String((e && e.message) || e).slice(0, 150)); }  // any model error: try the next model
+    });
   },
 };
 
 async function generate(env, tier, system, msgs, search) {
-  const free = [...FREE_ORDER].sort(() => Math.random() - 0.5);
+  const fast = ["groq", "cerebras", "gemini"].sort(() => Math.random() - 0.5);
+  const free = [...fast, "cloudflare", "openrouter"];
   const order = tier === "free" ? free : ["claude", ...free];
   for (const name of order) {
     try {
@@ -172,7 +242,7 @@ async function diag(req, env) {
     const t0 = Date.now();
     try {
       const r = await PROVIDERS[name](env, "Reply with exactly: OK", [{ role: "user", content: "hi" }], false);
-      out[name] = r ? "ok (" + (Date.now() - t0) + " ms): " + String(r).slice(0, 40) : "not configured (no key) or empty reply";
+      out[name] = r ? "ok (" + (Date.now() - t0) + " ms, " + (lastModel[name] || "") + "): " + String(r).slice(0, 40) : "not configured (no key) or empty reply";
     } catch (e) { out[name] = "FAIL: " + String((e && e.message) || e).slice(0, 220); }
   }
   return json(out);
