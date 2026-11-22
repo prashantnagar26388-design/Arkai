@@ -1,0 +1,20 @@
+name: Deploy server
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**"]
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Put the D1 database id into wrangler.toml
+        run: sed -i "s/PASTE_DATABASE_ID_HERE/${{ secrets.D1_DATABASE_ID }}/" worker/wrangler.toml
+      - name: Deploy Worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: deploy --keep-vars

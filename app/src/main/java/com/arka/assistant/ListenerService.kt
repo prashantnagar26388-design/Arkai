@@ -1,0 +1,267 @@
+package com.arka.assistant
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.telecom.TelecomManager
+import android.telephony.TelephonyManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.Locale
+import android.speech.RecognitionListener as AndroidListener
+
+/**
+ * Always-on voice service: waits for "Arka", listens to the command, talks back, runs phone actions,
+ * and announces incoming calls ("Rahul is calling, should I pick up?").
+ */
+class ListenerService : Service() {
+
+    companion object {
+        private const val CH = "arka_listen"
+        private val STOP = Regex("""^(stop|bye|goodbye|ok bye|okay bye|that's all|thats all|thank you|thanks|bas|ruko)\b""", RegexOption.IGNORE_CASE)
+        private val YES = setOf("yes", "yeah", "yep", "pick", "answer", "haan", "han", "utha", "uthao", "okay", "ok", "sure")
+        private val NO = setOf("no", "nope", "cut", "reject", "decline", "nahi", "nahin", "kaat", "mat")
+
+        fun start(ctx: Context) {
+            ContextCompat.startForegroundService(ctx, Intent(ctx, ListenerService::class.java))
+        }
+        fun stop(ctx: Context) {
+            ctx.stopService(Intent(ctx, ListenerService::class.java))
+        }
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var engine: WakeEngine? = null
+    private var recognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private val doneCallbacks = HashMap<String, () -> Unit>()
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var busy = false
+    private var ringScheduled = false
+    private var ringNumber: String? = null
+    private var inCallPrompt = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
+
+    override fun onCreate() {
+        super.onCreate()
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel(CH, "Arka listening", NotificationManager.IMPORTANCE_LOW))
+        try {
+            ServiceCompat.startForeground(this, 1, buildNotif("Starting..."), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } catch (e: Exception) {
+            stopSelf(); return
+        }
+        ChatState.listening = true
+        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "arka:listen").apply { acquire() }
+
+        tts = TextToSpeech(this) { st ->
+            if (st == TextToSpeech.SUCCESS) { tts?.language = Locale("en", "IN"); ttsReady = true }
+        }
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {}
+            override fun onDone(id: String?) { fire(id) }
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun onError(id: String?) { fire(id) }
+        })
+
+        ContextCompat.registerReceiver(
+            this, callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED
+        )
+
+        engine = WakeEngine(this, { onWake() }, { msg -> updateNotif(msg); stopSelf() })
+        updateNotif("Say \"Hey Arka\"")
+        startWake()
+    }
+
+    override fun onDestroy() {
+        ChatState.listening = false
+        main.removeCallbacksAndMessages(null)
+        try { unregisterReceiver(callReceiver) } catch (_: Exception) {}
+        engine?.release()
+        recognizer?.destroy()
+        tts?.shutdown()
+        wakeLock?.let { if (it.isHeld) it.release() }
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    // ---------- notification ----------
+    private fun buildNotif(text: String): Notification {
+        val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        return NotificationCompat.Builder(this, CH)
+            .setContentTitle("Arka").setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true).setContentIntent(pi).build()
+    }
+    private fun updateNotif(text: String) {
+        getSystemService(NotificationManager::class.java).notify(1, buildNotif(text))
+    }
+
+    // ---------- wake word (Heed "Hey Arka" model, runs on-device) ----------
+    private fun startWake() {
+        if (busy) return
+        engine?.start()
+    }
+
+    private fun stopWake() {
+        engine?.stop()
+    }
+
+    private fun resumeWake() {
+        busy = false
+        main.postDelayed({ startWake() }, 500)
+    }
+
+    private fun onWake() {
+        if (busy) return
+        busy = true
+        stopWake()
+        speak("Yeah?") { listenOnce { converse(it) } }
+    }
+
+    // ---------- talking ----------
+    private fun fire(id: String?) {
+        main.post { id?.let { doneCallbacks.remove(it) }?.invoke() }
+    }
+
+    private fun speak(text: String, onDone: () -> Unit = {}) {
+        if (!ttsReady) { onDone(); return }
+        val id = "u" + System.nanoTime()
+        doneCallbacks[id] = onDone
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+    }
+
+    private fun listenOnce(onResult: (String?) -> Unit) {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) { onResult(null); return }
+        recognizer?.destroy()
+        val r = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = r
+        var done = false
+        val finish: (String?) -> Unit = { t ->
+            if (!done) {
+                done = true
+                r.destroy()
+                if (recognizer === r) recognizer = null
+                onResult(t)
+            }
+        }
+        r.setRecognitionListener(object : AndroidListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) { finish(null) }
+            override fun onResults(results: Bundle?) {
+                finish(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull())
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+        }
+        r.startListening(i)
+        main.postDelayed({ finish(null) }, 12000)
+    }
+
+    /** One turn of conversation. Keeps listening for a follow-up until the user goes quiet. */
+    private fun converse(text: String?) {
+        if (text.isNullOrBlank()) { resumeWake(); return }
+        if (STOP.containsMatchIn(text.trim())) {
+            speak("Okay, call me if you need me.") { resumeWake() }
+            return
+        }
+        ChatState.messages.add(Msg("user", text))
+        scope.launch {
+            val p = Brain.ask(applicationContext, ChatState.messages.toList())
+            ChatState.messages.add(Msg("assistant", p.speech.ifBlank { "Done." }, p.raw))
+            val notes = p.actions.mapNotNull { Actions.run(applicationContext, it) }
+            val say = (listOf(p.speech) + notes).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Done." }
+            speak(say) { main.postDelayed({ listenOnce { converse(it) } }, 300) }
+        }
+    }
+
+    // ---------- incoming calls ----------
+    private val callReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            when (i.getStringExtra(TelephonyManager.EXTRA_STATE)) {
+                TelephonyManager.EXTRA_STATE_RINGING -> {
+                    i.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)?.let { ringNumber = it }
+                    if (!ringScheduled) {
+                        ringScheduled = true
+                        main.postDelayed({ announceCall() }, 900)
+                    }
+                }
+                TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+                    // On a call: release the microphone completely.
+                    ringScheduled = false; inCallPrompt = false
+                    busy = true; stopWake(); recognizer?.destroy(); recognizer = null
+                }
+                TelephonyManager.EXTRA_STATE_IDLE -> {
+                    ringScheduled = false; ringNumber = null; inCallPrompt = false
+                    recognizer?.destroy(); recognizer = null
+                    resumeWake()
+                }
+            }
+        }
+    }
+
+    private fun announceCall() {
+        busy = true; inCallPrompt = true
+        stopWake(); recognizer?.destroy(); recognizer = null
+        val who = Actions.nameFor(this, ringNumber)
+        speak("Incoming call from $who. Should I pick up?") {
+            if (inCallPrompt) listenOnce { answer -> inCallPrompt = false; answerCall(answer) }
+        }
+    }
+
+    private fun answerCall(answer: String?) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ANSWER_PHONE_CALLS) != PackageManager.PERMISSION_GRANTED) {
+            speak("I need permission to answer calls. Open setup in the app."); return
+        }
+        val words = (answer ?: "").lowercase().split(Regex("[^a-z']+")).toSet()
+        val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+        try {
+            when {
+                words.any { it in NO } -> if (Build.VERSION.SDK_INT >= 28) @Suppress("DEPRECATION") tm.endCall()
+                words.any { it in YES } -> @Suppress("DEPRECATION") tm.acceptRingingCall()
+            }
+        } catch (e: SecurityException) { /* permission revoked */ }
+        // The IDLE / OFFHOOK broadcast resumes or releases the microphone.
+    }
+}

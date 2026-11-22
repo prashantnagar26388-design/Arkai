@@ -1,0 +1,136 @@
+package com.arka.assistant
+
+import android.Manifest
+import android.app.SearchManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.ContactsContract
+import android.provider.MediaStore
+import android.provider.Settings
+import android.telecom.TelecomManager
+import android.telephony.SmsManager
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
+
+/** Executes the [[ACTION {...}]] tags that the AI returns. Returns a short note when something needs the user's attention. */
+object Actions {
+    private fun has(ctx: Context, perm: String) =
+        ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED
+
+    fun run(ctx: Context, a: JSONObject): String? = try {
+        when (a.optString("type")) {
+            "torch" -> torch(ctx, a.optString("state") != "off")
+            "brightness" -> brightness(ctx, a.optInt("percent", 50))
+            "volume" -> volume(ctx, a.optInt("percent", 50))
+            "call" -> call(ctx, a.optString("to"))
+            "sms" -> sms(ctx, a.optString("to"), a.optString("text"))
+            "open_app" -> openApp(ctx, a.optString("name"))
+            "play_music" -> playMusic(ctx, a.optString("query"))
+            else -> null
+        }
+    } catch (e: Exception) {
+        "That action failed."
+    }
+
+    private fun torch(ctx: Context, on: Boolean): String? {
+        val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val id = cm.cameraIdList.firstOrNull {
+            cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        } ?: return "I could not find a flashlight."
+        cm.setTorchMode(id, on)
+        return null
+    }
+
+    private fun brightness(ctx: Context, percent: Int): String? {
+        if (!Settings.System.canWrite(ctx)) {
+            ctx.startActivity(
+                Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + ctx.packageName))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            return "I need permission to change brightness. Allow it on the screen that just opened."
+        }
+        Settings.System.putInt(ctx.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+        Settings.System.putInt(ctx.contentResolver, Settings.System.SCREEN_BRIGHTNESS, percent.coerceIn(1, 100) * 255 / 100)
+        return null
+    }
+
+    private fun volume(ctx: Context, percent: Int): String? {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, percent.coerceIn(0, 100) * max / 100, 0)
+        return null
+    }
+
+    private fun resolveNumber(ctx: Context, to: String): String? {
+        if (Regex("^[+0-9 ()-]{5,}$").matches(to.trim())) return to.filter { it.isDigit() || it == '+' }
+        if (!has(ctx, Manifest.permission.READ_CONTACTS)) return null
+        ctx.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+            arrayOf("%$to%"), null
+        )?.use { if (it.moveToFirst()) return it.getString(0) }
+        return null
+    }
+
+    /** Name for an incoming number, or the number itself if not in contacts. */
+    fun nameFor(ctx: Context, number: String?): String {
+        if (number.isNullOrBlank() || !has(ctx, Manifest.permission.READ_CONTACTS)) return "an unknown number"
+        val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
+        ctx.contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) return it.getString(0) }
+        return number
+    }
+
+    private fun call(ctx: Context, to: String): String? {
+        if (!has(ctx, Manifest.permission.CALL_PHONE)) return "I need phone permission to make calls. Open Setup in the app."
+        val number = resolveNumber(ctx, to) ?: return "I could not find $to in your contacts."
+        val tm = ctx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+        tm.placeCall(Uri.fromParts("tel", number, null), Bundle())
+        return null
+    }
+
+    private fun sms(ctx: Context, to: String, text: String): String? {
+        if (!has(ctx, Manifest.permission.SEND_SMS)) return "I need SMS permission. Open Setup in the app."
+        val number = resolveNumber(ctx, to) ?: return "I could not find $to in your contacts."
+        @Suppress("DEPRECATION")
+        val sm = if (Build.VERSION.SDK_INT >= 31) ctx.getSystemService(SmsManager::class.java) else SmsManager.getDefault()
+        sm.sendMultipartTextMessage(number, null, sm.divideMessage(text), null, null)
+        return null
+    }
+
+    private fun openApp(ctx: Context, name: String): String? {
+        val pm = ctx.packageManager
+        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val app = pm.queryIntentActivities(main, 0).firstOrNull {
+            it.loadLabel(pm).toString().contains(name, ignoreCase = true)
+        } ?: return "I could not find an app called $name."
+        val launch = pm.getLaunchIntentForPackage(app.activityInfo.packageName) ?: return "I could not open $name."
+        ctx.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return null
+    }
+
+    private fun playMusic(ctx: Context, query: String): String? {
+        val i = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+            putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+            putExtra(SearchManager.QUERY, query)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            ctx.startActivity(i)
+        } catch (e: Exception) {
+            ctx.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(query)))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+        return null
+    }
+}

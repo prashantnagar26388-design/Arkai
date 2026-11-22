@@ -1,0 +1,13 @@
+name = "arka-api"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+# The deploy workflow replaces PASTE_DATABASE_ID_HERE with your D1 database id (GitHub secret D1_DATABASE_ID).
+[[d1_databases]]
+binding = "DB"
+database_name = "arka"
+database_id = "PASTE_DATABASE_ID_HERE"
+
+# Free Cloudflare AI (used as one of the free models in the chain)
+[ai]
+binding = "AI"

@@ -1,0 +1,2 @@
+# Copy to local.properties (Android Studio keeps sdk.dir there too)
+WORKER_URL=https://arka-api.YOURNAME.workers.dev
