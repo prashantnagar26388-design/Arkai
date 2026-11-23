@@ -75,6 +75,10 @@ fun SetupScreen(onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Setup", style = MaterialTheme.typography.headlineSmall)
+        var thr by remember { mutableStateOf(Store.wakeThreshold(ctx)) }
+        Text("Wake word strictness: " + String.format("%.2f", thr))
+        Text("Higher = fewer false wakes (you must say \"Hey Arka\" clearly). Lower = wakes easier. Switch \"Hey Arka\" off and on after changing.")
+        Slider(value = thr, onValueChange = { thr = it; Store.setWakeThreshold(ctx, it) }, valueRange = 0.60f..0.95f)
         Text("Tap each button once and allow. These let Arka call, message, change brightness and wake up by voice.")
         Button(onClick = { permLauncher.launch(PERMS) }, modifier = Modifier.fillMaxWidth()) {
             Text("1. Allow mic, phone, contacts, SMS")

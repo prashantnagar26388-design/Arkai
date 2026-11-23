@@ -1,6 +1,6 @@
 {
   "phrase": "hey arka",
-  "threshold": 0.5,
+  "threshold": 0.686,
   "sample_rate": 16000,
   "audio_window_samples": 16000,
   "n_mels": 40,
@@ -43,7 +43,7 @@
     "note": "Trigger when raw prob > threshold for `consecutive_frames` in a row, then suppress for `refractory_seconds`. ema_alpha is for display smoothing only (not the trigger gate; the EMA lags and was suppressing short, confident detections)."
   },
   "energy_gate": {
-    "rms_threshold_dbfs": -60.0,
+    "rms_threshold_dbfs": -55.0,
     "voice_band_min_fraction": 0.15,
     "voice_band_lo_hz": 100.0,
     "voice_band_hi_hz": 7000.0,

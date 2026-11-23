@@ -12,6 +12,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -67,6 +69,7 @@ class ListenerService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var busy = false
     private var ringScheduled = false
+    private var falseWakes = 0   // wakes with no speech after them; each one makes the wake word a little stricter
     private var ringNumber: String? = null
     private var inCallPrompt = false
 
@@ -100,7 +103,9 @@ class ListenerService : Service() {
             this, callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED
         )
 
-        engine = WakeEngine(this, { onWake() }, { msg -> updateNotif(msg); stopSelf() })
+        engine = WakeEngine(this, { onWake() }, { msg -> updateNotif(msg); stopSelf() }) {
+            minOf(0.95f, Store.wakeThreshold(this) + 0.04f * falseWakes)
+        }
         updateNotif("Say \"Hey Arka\"")
         startWake()
     }
@@ -139,16 +144,36 @@ class ListenerService : Service() {
         engine?.stop()
     }
 
-    private fun resumeWake() {
+    private fun resumeWake(delayMs: Long = 500) {
         busy = false
-        main.postDelayed({ startWake() }, 500)
+        main.postDelayed({ startWake() }, delayMs)
+    }
+
+    private fun beep() {
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+            tg.startTone(ToneGenerator.TONE_PROP_ACK, 150)
+            main.postDelayed({ try { tg.release() } catch (_: Exception) {} }, 400)
+        } catch (_: Exception) {}
     }
 
     private fun onWake() {
         if (busy) return
         busy = true
         stopWake()
-        speak("Yeah?") { listenOnce { converse(it) } }
+        beep()
+        main.postDelayed({
+            listenOnce { text ->
+                if (text.isNullOrBlank()) {
+                    // Nobody spoke: probably a false wake. Be quiet, get a bit stricter, and wait a few seconds.
+                    falseWakes = minOf(falseWakes + 1, 6)
+                    resumeWake(3000)
+                } else {
+                    falseWakes = 0
+                    converse(text)
+                }
+            }
+        }, 250)
     }
 
     // ---------- talking ----------

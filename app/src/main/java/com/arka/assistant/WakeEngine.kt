@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
 import ai.onnxruntime.OnnxTensor
@@ -22,12 +23,14 @@ class WakeEngine(
     private val ctx: Context,
     private val onWake: () -> Unit,
     private val onError: (String) -> Unit,
+    private val thresholdProvider: () -> Float,
 ) {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var running = false
     private var thread: Thread? = null
     private var env: OrtEnvironment? = null
     private var session: OrtSession? = null
+    private var noise: NoiseSuppressor? = null
 
     fun start() {
         if (running) return
@@ -86,8 +89,8 @@ class WakeEngine(
             val trig = meta.optJSONObject("trigger")
             val gate = meta.optJSONObject("energy_gate")
             val det = HeedDetector(
-                meta.getDouble("threshold").toFloat(),
-                trig?.optInt("consecutive_frames", 2) ?: 2,
+                thresholdProvider(),
+                maxOf(3, trig?.optInt("consecutive_frames", 2) ?: 2),
                 trig?.optDouble("refractory_seconds", 0.7) ?: 0.7,
                 gate?.optDouble("rms_threshold_dbfs", -55.0) ?: -55.0,
                 gate?.optDouble("voice_band_min_fraction", 0.15) ?: 0.15,
@@ -99,6 +102,7 @@ class WakeEngine(
             }
             rec = createRecord()
             if (rec == null) { main.post { onError("Could not open the microphone.") }; running = false; return }
+            try { if (NoiseSuppressor.isAvailable()) noise = NoiseSuppressor.create(rec.audioSessionId)?.also { it.enabled = true } } catch (_: Throwable) {}
             rec.startRecording()
             val chunk = 1600
             val pcm = ShortArray(chunk)
@@ -123,6 +127,8 @@ class WakeEngine(
             running = false
             main.post { onError("Wake word failed: " + (e.message ?: e.javaClass.simpleName)) }
         } finally {
+            try { noise?.release() } catch (_: Exception) {}
+            noise = null
             try { rec?.stop() } catch (_: Exception) {}
             try { rec?.release() } catch (_: Exception) {}
         }
