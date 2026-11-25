@@ -94,7 +94,8 @@ class ArkaNotificationListener : NotificationListenerService() {
         val isMessage = n.notification.category == Notification.CATEGORY_MESSAGE ||
             n.packageName in setOf("com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "com.google.android.apps.messaging", "com.samsung.android.messaging")
         if (isMessage && text.isNotBlank() && Store.announceMessages(this)) {
-            Handler(Looper.getMainLooper()).post { ListenerService.instance?.announceMessage(title, app, text.take(400)) }
+            val line = title + " on " + app + " says: " + text.take(160)
+            Handler(Looper.getMainLooper()).post { ListenerService.instance?.announceMessage(line) }
         }
     }
 }
