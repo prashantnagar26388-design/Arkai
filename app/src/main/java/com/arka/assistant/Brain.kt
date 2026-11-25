@@ -47,6 +47,11 @@ object Store {
     fun briefHour(c: Context): Int = p(c).getInt("brief_hour", 8)
     fun briefMinute(c: Context): Int = p(c).getInt("brief_min", 0)
     fun setBriefTime(c: Context, h: Int, m: Int) = p(c).edit().putInt("brief_hour", h).putInt("brief_min", m).apply()
+    fun bubbleOn(c: Context): Boolean = p(c).getBoolean("bubble_on", true)
+    fun setBubbleOn(c: Context, v: Boolean) = p(c).edit().putBoolean("bubble_on", v).apply()
+    fun bubbleX(c: Context): Int = p(c).getInt("bubble_x", -1)
+    fun bubbleY(c: Context): Int = p(c).getInt("bubble_y", -1)
+    fun setBubblePos(c: Context, x: Int, y: Int) = p(c).edit().putInt("bubble_x", x).putInt("bubble_y", y).apply()
     fun wakeSound(c: Context): Boolean = p(c).getBoolean("wake_sound", true)
     fun setWakeSound(c: Context, v: Boolean) = p(c).edit().putBoolean("wake_sound", v).apply()
     fun deviceId(c: Context): String =

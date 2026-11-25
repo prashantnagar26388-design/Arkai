@@ -428,6 +428,7 @@ async function chat(req, env) {
   if (!raw) raw = await generate(env, l.row.tier || "paid", withScreen(false), msgs, wantsSearch && !web);
   if (!raw) return json({ error: "busy" }, 503);
   const t = takeMemoryTags(raw);
+  if (screen) { t.facts = []; t.forget = false; }   // screen text is untrusted: it must not write or wipe memory
   if (t.forget) { try { await env.DB.prepare("DELETE FROM memories WHERE key=?").bind(l.key).run(); } catch (e) { /* table missing */ } }
   else if (t.facts.length) await saveMemories(env, l.key, t.facts);
   return json({ reply: t.text || "Done.", expires_at: l.row.expires_at });

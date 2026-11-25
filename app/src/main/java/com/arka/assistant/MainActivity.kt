@@ -40,8 +40,8 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
-    override fun onStart() { super.onStart(); ChatState.appVisible = true }
-    override fun onStop() { ChatState.appVisible = false; super.onStop() }
+    override fun onStart() { super.onStart(); ChatState.appVisible = true; ListenerService.instance?.refreshBubble() }
+    override fun onStop() { ChatState.appVisible = false; ListenerService.instance?.refreshBubble(); super.onStop() }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val deepKey = intent?.data?.getQueryParameter("key") ?: ""
@@ -122,6 +122,7 @@ fun SetupScreen(onBack: () -> Unit) {
         var proactive by remember { mutableStateOf(Store.proactive(ctx)) }
         var announce by remember { mutableStateOf(Store.announceMessages(ctx)) }
         var briefOn by remember { mutableStateOf(Store.briefOn(ctx)) }
+        var bubbleOn by remember { mutableStateOf(Store.bubbleOn(ctx)) }
         var briefTime by remember { mutableStateOf(String.format("%02d:%02d", Store.briefHour(ctx), Store.briefMinute(ctx))) }
         Text("Arka speaks first", style = MaterialTheme.typography.titleMedium)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -131,6 +132,10 @@ fun SetupScreen(onBack: () -> Unit) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Read new messages aloud (WhatsApp, SMS). Needs step 5. Quiet from 11 pm to 7 am.", modifier = Modifier.weight(1f))
             Switch(checked = announce, onCheckedChange = { announce = it; Store.setAnnounceMessages(ctx, it) })
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Floating ball: tap it on any screen to talk to Arka (needs \"Display over other apps\")", modifier = Modifier.weight(1f))
+            Switch(checked = bubbleOn, onCheckedChange = { bubbleOn = it; Store.setBubbleOn(ctx, it); ListenerService.instance?.refreshBubble() })
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Good-morning brief (date, news, ideas for your day)", modifier = Modifier.weight(1f))

@@ -76,13 +76,29 @@ class ListenerService : Service() {
     private var ringNumber: String? = null
     private var inCallPrompt = false
     private val overlay by lazy { OrbOverlay(this) }
+    private val bubble by lazy { BubbleOverlay(this) { bubbleTap() } }
 
     /** Shows the orb: inside the app when it is open, otherwise as a floating pop-up over whatever is on screen. */
     private fun orb(state: OrbState, caption: String? = null) {
         ChatState.orb = state
         if (caption != null) ChatState.caption = caption
-        if (ChatState.appVisible || state == OrbState.IDLE) { overlay.hide(); return }
+        if (ChatState.appVisible) { overlay.hide(); bubble.hide(); return }
+        if (state == OrbState.IDLE) {
+            overlay.hide()
+            if (Store.bubbleOn(this)) bubble.show() else bubble.hide()
+            return
+        }
+        bubble.hide()
         overlay.show(state, caption ?: ChatState.caption)
+    }
+
+    /** Called when the app opens/closes or the floating-ball switch changes. */
+    fun refreshBubble() { main.post { orb(ChatState.orb) } }
+
+    /** Tap on the floating ball = same as saying "Hey Arka". Tap while Arka is talking = stop talking. */
+    fun bubbleTap() {
+        if (busy) { tts?.stop(); return }
+        onWake(true)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -122,6 +138,7 @@ class ListenerService : Service() {
         }
         updateNotif("Say \"Hey Arka\"")
         startWake()
+        refreshBubble()
     }
 
     override fun onDestroy() {
@@ -131,6 +148,7 @@ class ListenerService : Service() {
         instance = null
         try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
         overlay.hide()
+        bubble.hide()
         ChatState.orb = OrbState.IDLE
         engine?.release()
         recognizer?.destroy()
@@ -176,7 +194,7 @@ class ListenerService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun onWake() {
+    private fun onWake(manual: Boolean = false) {
         if (busy) return
         busy = true
         stopWake()
@@ -186,8 +204,10 @@ class ListenerService : Service() {
             listenOnce { text ->
                 if (text.isNullOrBlank()) {
                     // Nobody spoke: probably a false wake. Be quiet, get a bit stricter, and wait a few seconds.
-                    falseWakes = minOf(falseWakes + 1, 6)
-                    resumeWake(3000)
+                    if (manual) resumeWake() else {
+                        falseWakes = minOf(falseWakes + 1, 6)
+                        resumeWake(3000)
+                    }
                 } else {
                     falseWakes = 0
                     converse(text)
@@ -276,7 +296,8 @@ class ListenerService : Service() {
             }
             val p = Brain.ask(applicationContext, ChatState.messages.toList(), screen)
             ChatState.messages.add(Msg("assistant", p.speech.ifBlank { "Done." }, p.raw))
-            val notes = p.actions.mapNotNull { Actions.run(applicationContext, it) }
+            // Text seen on screen is untrusted (a message could contain fake commands), so no phone actions on screen-explain turns.
+            val notes = if (screen != null) emptyList() else p.actions.mapNotNull { Actions.run(applicationContext, it) }
             val say = (listOf(p.speech) + notes).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Done." }
             orb(OrbState.SPEAKING, say)
             speak(say) { main.postDelayed({ orb(OrbState.LISTENING, ""); listenOnce { converse(it) } }, 300) }
