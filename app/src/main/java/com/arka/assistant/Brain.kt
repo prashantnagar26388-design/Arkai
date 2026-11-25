@@ -47,6 +47,8 @@ object Store {
     fun briefHour(c: Context): Int = p(c).getInt("brief_hour", 8)
     fun briefMinute(c: Context): Int = p(c).getInt("brief_min", 0)
     fun setBriefTime(c: Context, h: Int, m: Int) = p(c).edit().putInt("brief_hour", h).putInt("brief_min", m).apply()
+    fun pauseWhilePlaying(c: Context): Boolean = p(c).getBoolean("pause_playing", true)
+    fun setPauseWhilePlaying(c: Context, v: Boolean) = p(c).edit().putBoolean("pause_playing", v).apply()
     fun bubbleOn(c: Context): Boolean = p(c).getBoolean("bubble_on", true)
     fun setBubbleOn(c: Context, v: Boolean) = p(c).edit().putBoolean("bubble_on", v).apply()
     fun bubbleX(c: Context): Int = p(c).getInt("bubble_x", -1)

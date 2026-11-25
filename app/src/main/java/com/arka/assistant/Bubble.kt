@@ -20,7 +20,7 @@ class BubbleOverlay(private val ctx: Context, private val onTap: () -> Unit) {
     fun show() {
         if (view != null) return
         if (!Settings.canDrawOverlays(ctx)) return
-        val size = (58 * dp).toInt()
+        val size = (46 * dp).toInt()
         val sw = ctx.resources.displayMetrics.widthPixels
         val sh = ctx.resources.displayMetrics.heightPixels
         val v = ImageView(ctx).apply {

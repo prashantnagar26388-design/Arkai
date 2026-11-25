@@ -94,6 +94,34 @@ object Actions {
         return number
     }
 
+    data class Contact(val name: String, val number: String)
+
+    /** Contacts that match a spoken name (exact name first). Several different people can come back, so the caller can ask which one. */
+    fun findContacts(ctx: Context, query: String): List<Contact> {
+        val q = query.trim()
+        if (q.isBlank()) return emptyList()
+        if (Regex("^[+0-9 ()-]{5,}$").matches(q)) return listOf(Contact(q, q.filter { it.isDigit() || it == '+' }))
+        if (!has(ctx, Manifest.permission.READ_CONTACTS)) return emptyList()
+        val all = ArrayList<Contact>()
+        ctx.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+            arrayOf("%$q%"), null
+        )?.use { while (it.moveToNext()) all.add(Contact(it.getString(0) ?: "", it.getString(1) ?: "")) }
+        val exact = all.filter { it.name.equals(q, ignoreCase = true) }
+        val pool = if (exact.isNotEmpty()) exact else all
+        return pool.distinctBy { c -> c.number.filter { it.isDigit() }.takeLast(10) }.take(4)
+    }
+
+    /** Places the call. Only used after the user has said yes. */
+    fun dial(ctx: Context, number: String): String? {
+        if (!has(ctx, Manifest.permission.CALL_PHONE)) return "I need phone permission to make calls. Open Setup in the app."
+        val tm = ctx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+        tm.placeCall(Uri.fromParts("tel", number, null), Bundle())
+        return null
+    }
+
     private fun call(ctx: Context, to: String): String? {
         if (!has(ctx, Manifest.permission.CALL_PHONE)) return "I need phone permission to make calls. Open Setup in the app."
         val number = resolveNumber(ctx, to) ?: return "I could not find $to in your contacts."

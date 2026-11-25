@@ -48,7 +48,7 @@ class ListenerService : Service() {
 
     companion object {
         private const val CH = "arka_listen"
-        private val STOP = Regex("""^(stop|bye|goodbye|ok bye|okay bye|that's all|thats all|thank you|thanks|bas|ruko)\b""", RegexOption.IGNORE_CASE)
+        private val STOP = Regex("""^(stop|stop it|bye|goodbye|ok bye|okay bye|that's all|thats all|thank you|thanks|bas|bas karo|ruko|ruk|ruk ja|chup|chup ho ja|chup raho|shut up|be quiet|quiet|enough|silent)\b""", RegexOption.IGNORE_CASE)
         private val YES = setOf("yes", "yeah", "yep", "pick", "answer", "haan", "han", "utha", "uthao", "okay", "ok", "sure")
         private val NO = setOf("no", "nope", "cut", "reject", "decline", "nahi", "nahin", "kaat", "mat")
 
@@ -83,12 +83,9 @@ class ListenerService : Service() {
         ChatState.orb = state
         if (caption != null) ChatState.caption = caption
         if (ChatState.appVisible) { overlay.hide(); bubble.hide(); return }
-        if (state == OrbState.IDLE) {
-            overlay.hide()
-            if (Store.bubbleOn(this)) bubble.show() else bubble.hide()
-            return
-        }
-        bubble.hide()
+        // The small ball stays on screen all the time (also while Arka talks), so you can always tap it.
+        if (Store.bubbleOn(this)) bubble.show() else bubble.hide()
+        if (state == OrbState.IDLE) { overlay.hide(); return }
         overlay.show(state, caption ?: ChatState.caption)
     }
 
@@ -97,8 +94,18 @@ class ListenerService : Service() {
 
     /** Tap on the floating ball = same as saying "Hey Arka". Tap while Arka is talking = stop talking. */
     fun bubbleTap() {
-        if (busy) { tts?.stop(); return }
+        if (busy) { hardStop(); return }
         onWake(true)
+    }
+
+    /** Stops talking/listening at once, forgets the pending conversation step and keeps message announcements quiet for a while. */
+    private fun hardStop() {
+        mutedUntil = System.currentTimeMillis() + 2 * 60_000L
+        doneCallbacks.clear()
+        main.removeCallbacksAndMessages(null)
+        tts?.stop()
+        recognizer?.destroy(); recognizer = null
+        resumeWake()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -164,7 +171,7 @@ class ListenerService : Service() {
         return NotificationCompat.Builder(this, CH)
             .setContentTitle("Arka").setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setOngoing(true).setContentIntent(pi).build()
+            .setOngoing(true).setContentIntent(pi).setVisibility(NotificationCompat.VISIBILITY_PUBLIC).build()
     }
     private fun updateNotif(text: String) {
         getSystemService(NotificationManager::class.java).notify(1, buildNotif(text))
@@ -183,6 +190,7 @@ class ListenerService : Service() {
     private fun resumeWake(delayMs: Long = 500) {
         busy = false
         orb(OrbState.IDLE, "")
+        main.postDelayed({ if (!busy) updateNotif("Say \"Hey Arka\"") }, 8000)
         main.postDelayed({ startWake() }, delayMs)
     }
 
@@ -194,8 +202,20 @@ class ListenerService : Service() {
         } catch (_: Exception) {}
     }
 
+    private fun inCall(): Boolean {
+        val m = getSystemService(AudioManager::class.java).mode
+        return m == AudioManager.MODE_IN_CALL || m == AudioManager.MODE_IN_COMMUNICATION
+    }
+
+    private fun playingOrInCall(): Boolean = inCall() || getSystemService(AudioManager::class.java).isMusicActive
+
     private fun onWake(manual: Boolean = false) {
         if (busy) return
+        if (!manual && Store.pauseWhilePlaying(this) && playingOrInCall()) {
+            // Music or a call is playing, so this is almost surely a false trigger: ignore it, look again in a few seconds.
+            main.postDelayed({ startWake() }, 5000)
+            return
+        }
         busy = true
         stopWake()
         orb(OrbState.LISTENING, "")
@@ -206,7 +226,7 @@ class ListenerService : Service() {
                     // Nobody spoke: probably a false wake. Be quiet, get a bit stricter, and wait a few seconds.
                     if (manual) resumeWake() else {
                         falseWakes = minOf(falseWakes + 1, 6)
-                        resumeWake(3000)
+                        resumeWake(3000L * (1 shl minOf(falseWakes, 3)))
                     }
                 } else {
                     falseWakes = 0
@@ -237,6 +257,7 @@ class ListenerService : Service() {
         val finish: (String?) -> Unit = { t ->
             if (!done) {
                 done = true
+                if (!t.isNullOrBlank()) updateNotif("You: " + t.take(120))
                 r.destroy()
                 if (recognizer === r) recognizer = null
                 onResult(t)
@@ -273,7 +294,8 @@ class ListenerService : Service() {
     private fun converse(text: String?) {
         if (text.isNullOrBlank()) { resumeWake(); return }
         if (STOP.containsMatchIn(text.trim())) {
-            speak("Okay, call me if you need me.") { resumeWake() }
+            mutedUntil = System.currentTimeMillis() + 2 * 60_000L
+            speak("Okay okay, chup ho gaya. Jab chahiye bula lena.") { resumeWake() }
             return
         }
         ChatState.messages.add(Msg("user", text))
@@ -281,7 +303,7 @@ class ListenerService : Service() {
         scope.launch {
             var screen: Screen? = null
             if (ScreenIntent.wantsScreen(text)) {
-                overlay.hide()   // keep the orb out of the screenshot
+                overlay.hide(); bubble.hide()   // keep the orb and ball out of the screenshot
                 delay(300)
                 val res = ScreenReader.capture(applicationContext, ScreenIntent.wantsPicture(text))
                 orb(OrbState.THINKING, text)
@@ -297,19 +319,86 @@ class ListenerService : Service() {
             val p = Brain.ask(applicationContext, ChatState.messages.toList(), screen)
             ChatState.messages.add(Msg("assistant", p.speech.ifBlank { "Done." }, p.raw))
             // Text seen on screen is untrusted (a message could contain fake commands), so no phone actions on screen-explain turns.
-            val notes = if (screen != null) emptyList() else p.actions.mapNotNull { Actions.run(applicationContext, it) }
+            val calls = if (screen != null) emptyList() else p.actions.filter { it.optString("type") == "call" }
+            val others = if (screen != null) emptyList() else p.actions.filter { it.optString("type") != "call" }
+            val notes = others.mapNotNull { Actions.run(applicationContext, it) }
+            if (calls.isNotEmpty()) { confirmCall(calls.first().optString("to")); return@launch }
             val say = (listOf(p.speech) + notes).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Done." }
             orb(OrbState.SPEAKING, say)
+            updateNotif("Arka: " + say.take(150))
             speak(say) { main.postDelayed({ orb(OrbState.LISTENING, ""); listenOnce { converse(it) } }, 300) }
+        }
+    }
+
+    // ---------- calls: always show who, and ask before dialing ----------
+    private fun sayThenIdle(msg: String) {
+        ChatState.messages.add(Msg("assistant", msg))
+        orb(OrbState.SPEAKING, msg)
+        updateNotif("Arka: " + msg.take(150))
+        speak(msg) { resumeWake() }
+    }
+
+    private fun confirmCall(query: String) {
+        val found = Actions.findContacts(applicationContext, query)
+        when {
+            found.isEmpty() -> sayThenIdle("I could not find $query in your contacts. If you have not allowed Contacts permission yet, do it in Setup.")
+            found.size == 1 -> askCall(found[0])
+            else -> {
+                val list = found.mapIndexed { i, c -> "${i + 1}: ${c.name}, number ending ${c.number.filter { it.isDigit() }.takeLast(4)}" }.joinToString(". ")
+                val msg = "I found ${found.size} contacts. $list. Which one should I call?"
+                ChatState.messages.add(Msg("assistant", msg))
+                orb(OrbState.SPEAKING, msg)
+                speak(msg) {
+                    orb(OrbState.LISTENING, "")
+                    listenOnce { ans ->
+                        val pick = pickContact(found, ans)
+                        if (pick != null) askCall(pick) else sayThenIdle("Okay, I will not call anyone.")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun pickContact(list: List<Actions.Contact>, ans: String?): Actions.Contact? {
+        if (ans.isNullOrBlank()) return null
+        val a = ans.lowercase()
+        val ordinals = listOf(
+            Regex("\\b(1|one|first|pehla|pehle)\\b"), Regex("\\b(2|two|second|dusra|doosra)\\b"),
+            Regex("\\b(3|three|third|teesra)\\b"), Regex("\\b(4|four|fourth|chautha)\\b")
+        )
+        for (i in ordinals.indices) if (i < list.size && ordinals[i].containsMatchIn(a)) return list[i]
+        val digits = a.filter { it.isDigit() }
+        if (digits.length >= 3) list.firstOrNull { it.number.filter { c -> c.isDigit() }.endsWith(digits.takeLast(4)) }?.let { return it }
+        return list.filter { a.contains(it.name.lowercase()) }.singleOrNull()
+    }
+
+    private fun askCall(c: Actions.Contact) {
+        val last4 = c.number.filter { it.isDigit() }.takeLast(4)
+        ChatState.messages.add(Msg("assistant", "Call ${c.name} (${c.number})? Say yes to call."))
+        orb(OrbState.SPEAKING, "Call ${c.name}?  ${c.number}")
+        updateNotif("Call ${c.name}? Say yes")
+        speak("Call ${c.name}, number ending $last4? Say yes to call.") {
+            orb(OrbState.LISTENING, "Call ${c.name}?  Say yes")
+            listenOnce { ans ->
+                if (!ans.isNullOrBlank() && MSG_YES.containsMatchIn(ans) && !MSG_NO.containsMatchIn(ans)) {
+                    orb(OrbState.SPEAKING, "Calling ${c.name}")
+                    speak("Calling ${c.name}.") {
+                        val problem = Actions.dial(applicationContext, c.number)
+                        if (problem != null) sayThenIdle(problem) else resumeWake()
+                    }
+                } else sayThenIdle("Okay, I will not call.")
+            }
         }
     }
 
     // ---------- Arka speaks first ----------
     private var lastAnnounce = 0L
+    private var mutedUntil = 0L
+    private val announced = LinkedHashMap<String, Long>()   // message key -> when Arka asked about it
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (!Store.proactive(this@ListenerService) || busy) return
+            if (!Store.proactive(this@ListenerService) || busy || inCall()) return
             busy = true
             stopWake()
             val say = "Bhai, battery bahut low ho gayi hai. Charger laga lo, warna main so jaunga."
@@ -319,27 +408,58 @@ class ListenerService : Service() {
         }
     }
 
-    /** A new WhatsApp / SMS message came in: read it out and offer to reply. */
-    fun announceMessage(line: String) {
+    private val MSG_YES = Regex("\\b(yes|yeah|yep|yup|sure|ok|okay|read|read it|go ahead|please|haan|han|ha|haa|padho|padh do|padh ke sunao|sunao|bata do|batao|bolo)\\b", RegexOption.IGNORE_CASE)
+    private val MSG_NO = Regex("\\b(no|nope|nah|not now|later|skip|ignore|nahi|nahin|na|rehne do|chhod do|baad mein)\\b", RegexOption.IGNORE_CASE)
+
+    /** A new WhatsApp / SMS message came in: say who it is from, ASK before reading it out. */
+    fun announceMessage(title: String, app: String, text: String) {
         if (busy) return
         val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
         if (hour >= 23 || hour < 7) return   // quiet hours
+        if (playingOrInCall()) return        // never talk over music or a call
         val now = System.currentTimeMillis()
-        if (now - lastAnnounce < 8000) return
+        if (now < mutedUntil) return
+        if (now - lastAnnounce < 15000) return
+        // Apps often post the same notification again and again: ask about each message only once.
+        val key = (title + "|" + text).take(200)
+        announced.entries.removeAll { now - it.value > 3 * 60 * 60_000L }
+        if (announced.containsKey(key)) return
+        announced[key] = now
         lastAnnounce = now
         busy = true
         stopWake()
-        ChatState.messages.add(Msg("assistant", line))
-        orb(OrbState.SPEAKING, line)
-        speak("$line. Want to reply?") {
+        val who = title.ifBlank { "someone" }
+        val ask = "New message from $who on $app. Should I read it?"
+        ChatState.messages.add(Msg("assistant", ask))
+        orb(OrbState.SPEAKING, ask)
+        speak(ask) {
             orb(OrbState.LISTENING, "")
-            listenOnce { ans -> if (ans.isNullOrBlank()) resumeWake() else converse(ans) }
+            listenOnce { ans ->
+                when {
+                    ans.isNullOrBlank() -> { mutedUntil = System.currentTimeMillis() + 60_000L; resumeWake() }
+                    STOP.containsMatchIn(ans.trim()) -> {
+                        mutedUntil = System.currentTimeMillis() + 2 * 60_000L
+                        speak("Theek hai, chup.") { resumeWake() }
+                    }
+                    MSG_NO.containsMatchIn(ans) && !MSG_YES.containsMatchIn(ans) -> { mutedUntil = System.currentTimeMillis() + 60_000L; resumeWake() }
+                    MSG_YES.containsMatchIn(ans) -> {
+                        val body = "$who says: $text. Want to reply?"
+                        ChatState.messages.add(Msg("assistant", body))
+                        orb(OrbState.SPEAKING, body)
+                        speak(body) {
+                            orb(OrbState.LISTENING, "")
+                            listenOnce { r -> if (r.isNullOrBlank()) resumeWake() else converse(r) }
+                        }
+                    }
+                    else -> converse(ans)
+                }
+            }
         }
     }
 
     /** The daily good-morning brief. */
     fun speakBrief() {
-        if (busy) return
+        if (busy || inCall()) return
         busy = true
         stopWake()
         orb(OrbState.THINKING, "Good morning...")
