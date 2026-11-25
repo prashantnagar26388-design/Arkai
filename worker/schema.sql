@@ -27,3 +27,6 @@ CREATE TABLE IF NOT EXISTS orders (
 
 -- If you already created the licenses table earlier, run this once instead of re-creating it:
 -- ALTER TABLE licenses ADD COLUMN tier TEXT DEFAULT 'paid';
+
+CREATE TABLE IF NOT EXISTS memories (key TEXT, fact TEXT, created_at INTEGER);
+CREATE INDEX IF NOT EXISTS idx_mem_key ON memories(key);

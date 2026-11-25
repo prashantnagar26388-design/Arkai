@@ -9,4 +9,7 @@ import androidx.compose.runtime.setValue
 object ChatState {
     val messages = mutableStateListOf(Msg("assistant", "Yo! I'm Arka. Finally you built me. What's up?"))
     var listening by mutableStateOf(false)
+    var orb by mutableStateOf(OrbState.IDLE)
+    var caption by mutableStateOf("")
+    @Volatile var appVisible = false
 }

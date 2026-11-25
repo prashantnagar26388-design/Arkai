@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">Lets Arka read or screenshot the screen only when you ask it to explain what you are looking at. It never reads password fields or banking apps.</string>
+</resources>

@@ -11,6 +11,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
@@ -33,6 +34,10 @@ object Actions {
             "sms" -> sms(ctx, a.optString("to"), a.optString("text"))
             "open_app" -> openApp(ctx, a.optString("name"))
             "play_music" -> playMusic(ctx, a.optString("query"))
+            "alarm" -> alarm(ctx, a.optInt("hour", 7), a.optInt("minute", 0), a.optString("label"))
+            "timer" -> timer(ctx, a.optInt("seconds", 60), a.optString("label"))
+            "read_notifications" -> Notif.summary(ctx)
+            "reply_message" -> Notif.reply(ctx, a.optString("text"), a.optString("to"))
             else -> null
         }
     } catch (e: Exception) {
@@ -131,6 +136,29 @@ object Actions {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
         }
+        return null
+    }
+
+    private fun alarm(ctx: Context, hour: Int, minute: Int, label: String): String? {
+        val i = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
+            putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
+            if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(i)
+        return null
+    }
+
+    private fun timer(ctx: Context, seconds: Int, label: String): String? {
+        val i = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+            putExtra(AlarmClock.EXTRA_LENGTH, seconds.coerceIn(1, 86400))
+            if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(i)
         return null
     }
 }

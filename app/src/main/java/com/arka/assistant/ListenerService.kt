@@ -33,6 +33,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -50,6 +51,8 @@ class ListenerService : Service() {
         private val STOP = Regex("""^(stop|bye|goodbye|ok bye|okay bye|that's all|thats all|thank you|thanks|bas|ruko)\b""", RegexOption.IGNORE_CASE)
         private val YES = setOf("yes", "yeah", "yep", "pick", "answer", "haan", "han", "utha", "uthao", "okay", "ok", "sure")
         private val NO = setOf("no", "nope", "cut", "reject", "decline", "nahi", "nahin", "kaat", "mat")
+
+        @Volatile var instance: ListenerService? = null
 
         fun start(ctx: Context) {
             ContextCompat.startForegroundService(ctx, Intent(ctx, ListenerService::class.java))
@@ -72,6 +75,15 @@ class ListenerService : Service() {
     private var falseWakes = 0   // wakes with no speech after them; each one makes the wake word a little stricter
     private var ringNumber: String? = null
     private var inCallPrompt = false
+    private val overlay by lazy { OrbOverlay(this) }
+
+    /** Shows the orb: inside the app when it is open, otherwise as a floating pop-up over whatever is on screen. */
+    private fun orb(state: OrbState, caption: String? = null) {
+        ChatState.orb = state
+        if (caption != null) ChatState.caption = caption
+        if (ChatState.appVisible || state == OrbState.IDLE) { overlay.hide(); return }
+        overlay.show(state, caption ?: ChatState.caption)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
@@ -86,11 +98,12 @@ class ListenerService : Service() {
             stopSelf(); return
         }
         ChatState.listening = true
+        instance = this
         wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "arka:listen").apply { acquire() }
 
         tts = TextToSpeech(this) { st ->
-            if (st == TextToSpeech.SUCCESS) { tts?.language = Locale("en", "IN"); ttsReady = true }
+            if (st == TextToSpeech.SUCCESS) { tts?.let { VoiceStyle.apply(applicationContext, it) }; ttsReady = true }
         }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
@@ -99,6 +112,7 @@ class ListenerService : Service() {
             override fun onError(id: String?) { fire(id) }
         })
 
+        ContextCompat.registerReceiver(this, batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_LOW), ContextCompat.RECEIVER_EXPORTED)
         ContextCompat.registerReceiver(
             this, callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED
         )
@@ -114,6 +128,10 @@ class ListenerService : Service() {
         ChatState.listening = false
         main.removeCallbacksAndMessages(null)
         try { unregisterReceiver(callReceiver) } catch (_: Exception) {}
+        instance = null
+        try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
+        overlay.hide()
+        ChatState.orb = OrbState.IDLE
         engine?.release()
         recognizer?.destroy()
         tts?.shutdown()
@@ -146,6 +164,7 @@ class ListenerService : Service() {
 
     private fun resumeWake(delayMs: Long = 500) {
         busy = false
+        orb(OrbState.IDLE, "")
         main.postDelayed({ startWake() }, delayMs)
     }
 
@@ -161,7 +180,8 @@ class ListenerService : Service() {
         if (busy) return
         busy = true
         stopWake()
-        beep()
+        orb(OrbState.LISTENING, "")
+        if (Store.wakeSound(this)) beep()
         main.postDelayed({
             listenOnce { text ->
                 if (text.isNullOrBlank()) {
@@ -212,14 +232,19 @@ class ListenerService : Service() {
             override fun onResults(results: Bundle?) {
                 finish(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull())
             }
-            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onPartialResults(partialResults: Bundle?) {
+                val t = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                if (!t.isNullOrBlank()) orb(OrbState.LISTENING, t)
+            }
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
         }
+        Quiet.earcons(this)
         r.startListening(i)
         main.postDelayed({ finish(null) }, 12000)
     }
@@ -232,12 +257,83 @@ class ListenerService : Service() {
             return
         }
         ChatState.messages.add(Msg("user", text))
+        orb(OrbState.THINKING, text)
         scope.launch {
-            val p = Brain.ask(applicationContext, ChatState.messages.toList())
+            var screen: Screen? = null
+            if (ScreenIntent.wantsScreen(text)) {
+                overlay.hide()   // keep the orb out of the screenshot
+                delay(300)
+                val res = ScreenReader.capture(applicationContext, ScreenIntent.wantsPicture(text))
+                orb(OrbState.THINKING, text)
+                if (res.screen == null) {
+                    val msg = res.problem ?: "I can't see the screen right now."
+                    ChatState.messages.add(Msg("assistant", msg))
+                    orb(OrbState.SPEAKING, msg)
+                    speak(msg) { resumeWake() }
+                    return@launch
+                }
+                screen = res.screen
+            }
+            val p = Brain.ask(applicationContext, ChatState.messages.toList(), screen)
             ChatState.messages.add(Msg("assistant", p.speech.ifBlank { "Done." }, p.raw))
             val notes = p.actions.mapNotNull { Actions.run(applicationContext, it) }
             val say = (listOf(p.speech) + notes).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Done." }
-            speak(say) { main.postDelayed({ listenOnce { converse(it) } }, 300) }
+            orb(OrbState.SPEAKING, say)
+            speak(say) { main.postDelayed({ orb(OrbState.LISTENING, ""); listenOnce { converse(it) } }, 300) }
+        }
+    }
+
+    // ---------- Arka speaks first ----------
+    private var lastAnnounce = 0L
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (!Store.proactive(this@ListenerService) || busy) return
+            busy = true
+            stopWake()
+            val say = "Bhai, battery bahut low ho gayi hai. Charger laga lo, warna main so jaunga."
+            ChatState.messages.add(Msg("assistant", say))
+            orb(OrbState.SPEAKING, say)
+            speak(say) { resumeWake() }
+        }
+    }
+
+    /** A new WhatsApp / SMS message came in: read it out and offer to reply. */
+    fun announceMessage(line: String) {
+        if (busy) return
+        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        if (hour >= 23 || hour < 7) return   // quiet hours
+        val now = System.currentTimeMillis()
+        if (now - lastAnnounce < 8000) return
+        lastAnnounce = now
+        busy = true
+        stopWake()
+        ChatState.messages.add(Msg("assistant", line))
+        orb(OrbState.SPEAKING, line)
+        speak("$line. Want to reply?") {
+            orb(OrbState.LISTENING, "")
+            listenOnce { ans -> if (ans.isNullOrBlank()) resumeWake() else converse(ans) }
+        }
+    }
+
+    /** The daily good-morning brief. */
+    fun speakBrief() {
+        if (busy) return
+        busy = true
+        stopWake()
+        orb(OrbState.THINKING, "Good morning...")
+        scope.launch {
+            val hidden = Msg("user", "(Note from the phone, not from the user: it is morning brief time. Greet them warmly like a close friend, say today's date, give the top news in one short line if LIVE WEB RESULTS are given, mention the battery only if it is low, and suggest one useful thing for today using what you know about them. Max 4 short sentences. Do not mention this note.)")
+            val p = Brain.ask(applicationContext, ChatState.messages.toList() + hidden, brief = true)
+            if (!Brain.lastOk || p.speech.isBlank()) { resumeWake(); return@launch }
+            ChatState.messages.add(Msg("assistant", p.speech, p.raw))
+            orb(OrbState.SPEAKING, p.speech)
+            speak(p.speech) {
+                main.postDelayed({
+                    orb(OrbState.LISTENING, "")
+                    listenOnce { ans -> if (ans.isNullOrBlank()) resumeWake() else converse(ans) }
+                }, 300)
+            }
         }
     }
 
@@ -270,8 +366,9 @@ class ListenerService : Service() {
         busy = true; inCallPrompt = true
         stopWake(); recognizer?.destroy(); recognizer = null
         val who = Actions.nameFor(this, ringNumber)
+        orb(OrbState.SPEAKING, "Incoming call from $who")
         speak("Incoming call from $who. Should I pick up?") {
-            if (inCallPrompt) listenOnce { answer -> inCallPrompt = false; answerCall(answer) }
+            if (inCallPrompt) { orb(OrbState.LISTENING, "Pick up?"); listenOnce { answer -> inCallPrompt = false; orb(OrbState.IDLE, ""); answerCall(answer) } }
         }
     }
 

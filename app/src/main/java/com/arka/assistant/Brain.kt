@@ -32,11 +32,31 @@ object Store {
     /** How sure the model must be before "Hey Arka" wakes the app (0.60 - 0.95). Higher = fewer false wakes. */
     fun wakeThreshold(c: Context): Float = p(c).getFloat("wake_threshold", 0.80f)
     fun setWakeThreshold(c: Context, v: Float) = p(c).edit().putFloat("wake_threshold", v).apply()
+    fun voiceName(c: Context): String = p(c).getString("tts_voice", "") ?: ""
+    fun setVoiceName(c: Context, v: String) = p(c).edit().putString("tts_voice", v).apply()
+    fun speechRate(c: Context): Float = p(c).getFloat("tts_rate", 1.0f)
+    fun setSpeechRate(c: Context, v: Float) = p(c).edit().putFloat("tts_rate", v).apply()
+    fun lastGreet(c: Context): Long = p(c).getLong("last_greet", 0L)
+    fun setLastGreet(c: Context, v: Long) = p(c).edit().putLong("last_greet", v).apply()
+    fun proactive(c: Context): Boolean = p(c).getBoolean("proactive", true)
+    fun setProactive(c: Context, v: Boolean) = p(c).edit().putBoolean("proactive", v).apply()
+    fun announceMessages(c: Context): Boolean = p(c).getBoolean("announce_msgs", false)
+    fun setAnnounceMessages(c: Context, v: Boolean) = p(c).edit().putBoolean("announce_msgs", v).apply()
+    fun briefOn(c: Context): Boolean = p(c).getBoolean("brief_on", false)
+    fun setBriefOn(c: Context, v: Boolean) = p(c).edit().putBoolean("brief_on", v).apply()
+    fun briefHour(c: Context): Int = p(c).getInt("brief_hour", 8)
+    fun briefMinute(c: Context): Int = p(c).getInt("brief_min", 0)
+    fun setBriefTime(c: Context, h: Int, m: Int) = p(c).edit().putInt("brief_hour", h).putInt("brief_min", m).apply()
+    fun wakeSound(c: Context): Boolean = p(c).getBoolean("wake_sound", true)
+    fun setWakeSound(c: Context, v: Boolean) = p(c).edit().putBoolean("wake_sound", v).apply()
     fun deviceId(c: Context): String =
         Settings.Secure.getString(c.contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
 }
 
 object Brain {
+    /** False when the last request failed (so the app does not show an error as if Arka said it). */
+    @Volatile var lastOk = true
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -67,23 +87,32 @@ object Brain {
         } catch (e: Exception) { false to "No internet or server down." }
     }
 
-    suspend fun ask(ctx: Context, history: List<Msg>): Parsed = ActionParser.parse(reply(ctx, history))
+    suspend fun ask(ctx: Context, history: List<Msg>, screen: Screen? = null, brief: Boolean = false): Parsed =
+        ActionParser.parse(reply(ctx, history, screen, brief))
 
-    private suspend fun reply(ctx: Context, history: List<Msg>): String = withContext(Dispatchers.IO) {
+    private suspend fun reply(ctx: Context, history: List<Msg>, screen: Screen?, brief: Boolean): String = withContext(Dispatchers.IO) {
         val msgs = JSONArray()
         history.takeLast(16).forEach {
             msgs.put(JSONObject().put("role", it.role).put("text", it.raw ?: it.text))
         }
+        val body = JSONObject().put("messages", msgs).put("context", PhoneInfo.line(ctx))
+        if (brief) body.put("brief", true)
+        if (screen != null) {
+            val sj = JSONObject().put("app", screen.app).put("text", screen.text)
+            if (screen.imageB64 != null) sj.put("image", screen.imageB64)
+            body.put("screen", sj)
+        }
         val req = Request.Builder().url(BuildConfig.WORKER_URL + "/chat")
             .header("X-License", Store.key(ctx))
             .header("X-Device", Store.deviceId(ctx))
-            .post(JSONObject().put("messages", msgs).toString().toRequestBody("application/json".toMediaType()))
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
         try {
             client.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return@withContext errorText(res.code)
+                if (!res.isSuccessful) { lastOk = false; return@withContext errorText(res.code) }
+                lastOk = true
                 JSONObject(res.body?.string().orEmpty()).optString("reply").ifBlank { "Hmm, nothing came back." }
             }
-        } catch (e: Exception) { "Network issue, yaar. Check your internet." }
+        } catch (e: Exception) { lastOk = false; "Network issue, yaar. Check your internet." }
     }
 }
