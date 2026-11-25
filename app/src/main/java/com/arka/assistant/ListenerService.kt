@@ -49,7 +49,7 @@ class ListenerService : Service() {
     companion object {
         private const val CH = "arka_listen"
         private val STOP = Regex("""^(stop|stop it|bye|goodbye|ok bye|okay bye|that's all|thats all|thank you|thanks|bas|bas karo|ruko|ruk|ruk ja|chup|chup ho ja|chup raho|shut up|be quiet|quiet|enough|silent)\b""", RegexOption.IGNORE_CASE)
-        private val YES = setOf("yes", "yeah", "yep", "pick", "answer", "haan", "han", "utha", "uthao", "okay", "ok", "sure")
+        private val YES = setOf("yes", "yeah", "yep", "pick", "answer", "receive", "lift", "accept", "haan", "han", "ha", "haa", "utha", "uthao", "utho", "uthalo", "okay", "ok", "sure")
         private val NO = setOf("no", "nope", "cut", "reject", "decline", "nahi", "nahin", "kaat", "mat")
 
         @Volatile var instance: ListenerService? = null
@@ -342,7 +342,7 @@ class ListenerService : Service() {
         val found = Actions.findContacts(applicationContext, query)
         when {
             found.isEmpty() -> sayThenIdle("I could not find $query in your contacts. If you have not allowed Contacts permission yet, do it in Setup.")
-            found.size == 1 -> askCall(found[0])
+            found.size == 1 -> quickCall(found[0])
             else -> {
                 val list = found.mapIndexed { i, c -> "${i + 1}: ${c.name}, number ending ${c.number.filter { it.isDigit() }.takeLast(4)}" }.joinToString(". ")
                 val msg = "I found ${found.size} contacts. $list. Which one should I call?"
@@ -352,7 +352,7 @@ class ListenerService : Service() {
                     orb(OrbState.LISTENING, "")
                     listenOnce { ans ->
                         val pick = pickContact(found, ans)
-                        if (pick != null) askCall(pick) else sayThenIdle("Okay, I will not call anyone.")
+                        if (pick != null) quickCall(pick) else sayThenIdle("Okay, I will not call anyone.")
                     }
                 }
             }
@@ -372,23 +372,16 @@ class ListenerService : Service() {
         return list.filter { a.contains(it.name.lowercase()) }.singleOrNull()
     }
 
-    private fun askCall(c: Actions.Contact) {
-        val last4 = c.number.filter { it.isDigit() }.takeLast(4)
-        ChatState.messages.add(Msg("assistant", "Call ${c.name} (${c.number})? Say yes to call."))
-        orb(OrbState.SPEAKING, "Call ${c.name}?  ${c.number}")
-        updateNotif("Call ${c.name}? Say yes")
-        speak("Call ${c.name}, number ending $last4? Say yes to call.") {
-            orb(OrbState.LISTENING, "Call ${c.name}?  Say yes")
-            listenOnce { ans ->
-                if (!ans.isNullOrBlank() && MSG_YES.containsMatchIn(ans) && !MSG_NO.containsMatchIn(ans)) {
-                    orb(OrbState.SPEAKING, "Calling ${c.name}")
-                    speak("Calling ${c.name}.") {
-                        val problem = Actions.dial(applicationContext, c.number)
-                        if (problem != null) sayThenIdle(problem) else resumeWake()
-                    }
-                } else sayThenIdle("Okay, I will not call.")
-            }
-        }
+    /** Siri-style: no questions. Shows who is being called, says it in two words, dials after a moment. Tap the ball to cancel. */
+    private fun quickCall(c: Actions.Contact) {
+        ChatState.messages.add(Msg("assistant", "Calling ${c.name} (${c.number})"))
+        orb(OrbState.SPEAKING, "Calling ${c.name}\n${c.number}")
+        updateNotif("Calling ${c.name}  ${c.number}")
+        speak("Calling ${c.name}.")
+        main.postDelayed({
+            val problem = Actions.dial(applicationContext, c.number)
+            if (problem != null) sayThenIdle(problem) else resumeWake()
+        }, 1300)
     }
 
     // ---------- Arka speaks first ----------
@@ -508,7 +501,7 @@ class ListenerService : Service() {
         stopWake(); recognizer?.destroy(); recognizer = null
         val who = Actions.nameFor(this, ringNumber)
         orb(OrbState.SPEAKING, "Incoming call from $who")
-        speak("Incoming call from $who. Should I pick up?") {
+        speak("$who is calling. Pick up?") {
             if (inCallPrompt) { orb(OrbState.LISTENING, "Pick up?"); listenOnce { answer -> inCallPrompt = false; orb(OrbState.IDLE, ""); answerCall(answer) } }
         }
     }
