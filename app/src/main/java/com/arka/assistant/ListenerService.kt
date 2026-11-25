@@ -319,8 +319,11 @@ class ListenerService : Service() {
         }
     }
 
-    /** A new WhatsApp / SMS message came in: read it out and offer to reply. */
-    fun announceMessage(line: String) {
+    private val MSG_YES = Regex("\\b(yes|yeah|yep|yup|sure|ok|okay|read|read it|go ahead|please|haan|han|ha|haa|padho|padh do|padh ke sunao|sunao|bata do|batao|bolo)\\b", RegexOption.IGNORE_CASE)
+    private val MSG_NO = Regex("\\b(no|nope|nah|not now|later|skip|ignore|nahi|nahin|na|rehne do|chhod do|baad mein)\\b", RegexOption.IGNORE_CASE)
+
+    /** A new WhatsApp / SMS message came in: say who it is from, ASK before reading it out. */
+    fun announceMessage(title: String, app: String, text: String) {
         if (busy) return
         val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
         if (hour >= 23 || hour < 7) return   // quiet hours
@@ -329,11 +332,27 @@ class ListenerService : Service() {
         lastAnnounce = now
         busy = true
         stopWake()
-        ChatState.messages.add(Msg("assistant", line))
-        orb(OrbState.SPEAKING, line)
-        speak("$line. Want to reply?") {
+        val who = title.ifBlank { "someone" }
+        val ask = "New message from $who on $app. Should I read it?"
+        ChatState.messages.add(Msg("assistant", ask))
+        orb(OrbState.SPEAKING, ask)
+        speak(ask) {
             orb(OrbState.LISTENING, "")
-            listenOnce { ans -> if (ans.isNullOrBlank()) resumeWake() else converse(ans) }
+            listenOnce { ans ->
+                when {
+                    ans.isNullOrBlank() || (MSG_NO.containsMatchIn(ans) && !MSG_YES.containsMatchIn(ans)) -> resumeWake()
+                    MSG_YES.containsMatchIn(ans) -> {
+                        val body = "$who says: $text. Want to reply?"
+                        ChatState.messages.add(Msg("assistant", body))
+                        orb(OrbState.SPEAKING, body)
+                        speak(body) {
+                            orb(OrbState.LISTENING, "")
+                            listenOnce { r -> if (r.isNullOrBlank()) resumeWake() else converse(r) }
+                        }
+                    }
+                    else -> converse(ans)
+                }
+            }
         }
     }
 
