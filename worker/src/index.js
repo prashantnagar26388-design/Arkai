@@ -146,10 +146,10 @@ async function openaiCompat(url, key, model, system, msgs) {
     method: "POST",
     headers: { Authorization: "Bearer " + key, "content-type": "application/json" },
     body: JSON.stringify(Object.assign(
-      { model, max_tokens: 700, temperature: 0.85, messages: [{ role: "system", content: system }, ...msgs] },
+      { model, max_tokens: 300, temperature: 0.85, messages: [{ role: "system", content: system }, ...msgs] },
       /gpt-oss/i.test(model) ? { reasoning_effort: "low" } : {}   // keep "thinking" short so the reply is not cut off
     )),
-    signal: AbortSignal.timeout(msgs.some(m => Array.isArray(m.content)) ? 25000 : 9000),
+    signal: AbortSignal.timeout(msgs.some(m => Array.isArray(m.content)) ? 25000 : 6000),
   });
   if (!res.ok) {
     let body = "";
@@ -335,7 +335,7 @@ const PROVIDERS = {
     if (!env.AI) return null;
     return tryModels("cloudflare", [env.CF_MODEL, "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast"], async model => {
       try {
-        const r = await env.AI.run(model, { messages: [{ role: "system", content: s }, ...m], max_tokens: 500 });
+        const r = await env.AI.run(model, { messages: [{ role: "system", content: s }, ...m], max_tokens: 300 });
         return stripThink(r && (typeof r.response === "string" ? r.response : ""));
       } catch (e) { throw new Error("http 404 " + String((e && e.message) || e).slice(0, 150)); }  // any model error: try the next model
     });

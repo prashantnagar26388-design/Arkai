@@ -81,6 +81,7 @@ fun SetupScreen(onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Setup", style = MaterialTheme.typography.headlineSmall)
+        Text("Build: ${BuildConfig.BUILD_STAMP} UTC", style = MaterialTheme.typography.bodySmall)
         var previewTts by remember { mutableStateOf<TextToSpeech?>(null) }
         var voices by remember { mutableStateOf<List<Voice>>(emptyList()) }
         var voiceName by remember { mutableStateOf(Store.voiceName(ctx)) }

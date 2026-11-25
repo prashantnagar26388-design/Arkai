@@ -99,7 +99,10 @@ class ListenerService : Service() {
     }
 
     /** Stops talking/listening at once, forgets the pending conversation step and keeps message announcements quiet for a while. */
+    private var turnJob: kotlinx.coroutines.Job? = null
+
     private fun hardStop() {
+        turnJob?.cancel()
         mutedUntil = System.currentTimeMillis() + 2 * 60_000L
         doneCallbacks.clear()
         main.removeCallbacksAndMessages(null)
@@ -298,9 +301,29 @@ class ListenerService : Service() {
             speak("Okay okay, chup ho gaya. Jab chahiye bula lena.") { resumeWake() }
             return
         }
+        // Instant commands: no AI, no waiting.
+        Local.callTarget(text)?.let { q ->
+            if (Actions.findContacts(applicationContext, q).isNotEmpty()) {
+                ChatState.messages.add(Msg("user", text))
+                orb(OrbState.THINKING, text)
+                confirmCall(q)
+                return
+            }
+        }
+        Local.quick(text)?.let { (quickSay, quickAction) ->
+            ChatState.messages.add(Msg("user", text))
+            val note = quickAction?.let { Actions.run(applicationContext, it) }
+            val out = note ?: quickSay
+            ChatState.messages.add(Msg("assistant", out))
+            orb(OrbState.SPEAKING, out)
+            updateNotif("Arka: " + out)
+            speak(out) { resumeWake() }
+            return
+        }
         ChatState.messages.add(Msg("user", text))
         orb(OrbState.THINKING, text)
-        scope.launch {
+        turnJob?.cancel()
+        turnJob = scope.launch {
             var screen: Screen? = null
             if (ScreenIntent.wantsScreen(text)) {
                 overlay.hide(); bubble.hide()   // keep the orb and ball out of the screenshot

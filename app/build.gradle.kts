@@ -21,6 +21,7 @@ android {
         versionCode = 1
         versionName = "1.0"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        buildConfigField("String", "BUILD_STAMP", "\"${java.text.SimpleDateFormat("dd MMM, HH:mm", java.util.Locale.ENGLISH).format(java.util.Date())}\"")
         buildConfigField("String", "WORKER_URL", "\"${props.getProperty("WORKER_URL", "")}\"")
     }
     // Same signing key for every build, so new versions install over the old one and the phone id (used by the license) stays the same.
