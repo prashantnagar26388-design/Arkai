@@ -30,7 +30,7 @@ object Store {
     fun key(c: Context): String = p(c).getString("license", "") ?: ""
     fun saveKey(c: Context, k: String) = p(c).edit().putString("license", k.trim().uppercase()).apply()
     /** How sure the model must be before "Hey Arka" wakes the app (0.60 - 0.95). Higher = fewer false wakes. */
-    fun wakeThreshold(c: Context): Float = p(c).getFloat("wake_threshold", 0.80f)
+    fun wakeThreshold(c: Context): Float = p(c).getFloat("wake_threshold", 0.90f)
     fun setWakeThreshold(c: Context, v: Float) = p(c).edit().putFloat("wake_threshold", v).apply()
     fun voiceName(c: Context): String = p(c).getString("tts_voice", "") ?: ""
     fun setVoiceName(c: Context, v: String) = p(c).edit().putString("tts_voice", v).apply()

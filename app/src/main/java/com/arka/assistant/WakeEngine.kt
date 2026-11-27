@@ -90,7 +90,7 @@ class WakeEngine(
             val gate = meta.optJSONObject("energy_gate")
             val det = HeedDetector(
                 thresholdProvider(),
-                maxOf(3, trig?.optInt("consecutive_frames", 2) ?: 2),
+                maxOf(4, trig?.optInt("consecutive_frames", 2) ?: 2),
                 trig?.optDouble("refractory_seconds", 0.7) ?: 0.7,
                 gate?.optDouble("rms_threshold_dbfs", -55.0) ?: -55.0,
                 gate?.optDouble("voice_band_min_fraction", 0.15) ?: 0.15,

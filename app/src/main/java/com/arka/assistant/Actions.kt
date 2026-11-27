@@ -94,24 +94,55 @@ object Actions {
         return number
     }
 
-    data class Contact(val name: String, val number: String)
+    data class Contact(val name: String, val number: String, val starred: Boolean = false)
 
-    /** Contacts that match a spoken name (exact name first). Several different people can come back, so the caller can ask which one. */
+    /**
+     * Contacts that match a spoken name, best match only. Every spoken word must start a word of the saved name
+     * ("rahul" does not match "Sharma Electric"), the closest name wins, and only a real tie is returned as several people.
+     */
     fun findContacts(ctx: Context, query: String): List<Contact> {
         val q = query.trim()
         if (q.isBlank()) return emptyList()
         if (Regex("^[+0-9 ()-]{5,}$").matches(q)) return listOf(Contact(q, q.filter { it.isDigit() || it == '+' }))
         if (!has(ctx, Manifest.permission.READ_CONTACTS)) return emptyList()
+        val words = q.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return emptyList()
+        val key = words.maxByOrNull { it.length } ?: words[0]
         val all = ArrayList<Contact>()
         ctx.contentResolver.query(
             ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+            arrayOf(
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER,
+                ContactsContract.CommonDataKinds.Phone.STARRED
+            ),
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
-            arrayOf("%$q%"), null
-        )?.use { while (it.moveToNext()) all.add(Contact(it.getString(0) ?: "", it.getString(1) ?: "")) }
-        val exact = all.filter { it.name.equals(q, ignoreCase = true) }
-        val pool = if (exact.isNotEmpty()) exact else all
-        return pool.distinctBy { c -> c.number.filter { it.isDigit() }.takeLast(10) }.take(4)
+            arrayOf("%$key%"), null
+        )?.use { while (it.moveToNext()) all.add(Contact(it.getString(0) ?: "", it.getString(1) ?: "", it.getInt(2) == 1)) }
+
+        val scored = ArrayList<Pair<Contact, Int>>()
+        for (c in all) {
+            val name = c.name.lowercase()
+            val nameWords = name.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+            if (!words.all { w -> nameWords.any { it.startsWith(w) } }) continue
+            var score = when {
+                name == q.lowercase() -> 100
+                words.all { w -> nameWords.any { it == w } } -> 80
+                nameWords.firstOrNull()?.startsWith(words[0]) == true -> 60
+                else -> 40
+            }
+            score -= (nameWords.size - words.size).coerceAtLeast(0)   // fewer extra words in the saved name = closer match
+            scored.add(Pair(c, score))
+        }
+        if (scored.isEmpty()) return emptyList()
+        val best = scored.maxOf { it.second }
+        var top = scored.filter { it.second == best }.map { it.first }
+            .distinctBy { c -> c.number.filter { it.isDigit() }.takeLast(10) }
+        if (top.size > 1) {
+            val fav = top.filter { it.starred }
+            if (fav.size == 1) top = fav
+        }
+        return top.take(3)
     }
 
     /** Places the call. Only used after the user has said yes. */
